@@ -15,8 +15,29 @@ coverage
 *.swo
 *~
 **/node_modules
-**/.env
-**/.env.*
 **/attachments
 **/coverage
 **/.DS_Store
+
+# env and secrets — never copy credentials, keys, or local env files into
+# the build context/image. .env.example templates (no real values) are kept.
+**/.env*
+!**/.env.example
+.envrc
+**/.envrc
+*.pem
+**/*.pem
+*.key
+**/*.key
+id_rsa*
+**/id_rsa*
+credentials*.json
+**/credentials*.json
+
+# backups and archives — may contain mail data and secrets
+jsmails-backup.*
+**/jsmails-backup.*
+*.archive.gz
+**/*.archive.gz
+*.tgz
+**/*.tgz

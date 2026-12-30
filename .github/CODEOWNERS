@@ -1,0 +1,11 @@
+# Default owner for everything in the repository.
+* @hppanpaliya
+
+# Security-sensitive areas (same owner, listed explicitly so changes here
+# always request review even if the default above is ever narrowed).
+/.github/ @hppanpaliya
+/SECURITY.md @hppanpaliya
+/Dockerfile @hppanpaliya
+/Dockerfile.prod @hppanpaliya
+/docker-compose.yml @hppanpaliya
+/mailserver/ @hppanpaliya

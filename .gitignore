@@ -32,12 +32,15 @@ yarn-error.log*
 /coverage
 
 
-# env
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+# env and secrets — never commit credentials, keys, or local env files.
+# .env.example templates (no real values) stay tracked.
+**/.env*
+!**/.env.example
+.envrc
+*.pem
+*.key
+id_rsa*
+credentials*.json
 
 
 # pnpm-lock.yaml is the single source of truth — never commit npm or yarn lockfiles
