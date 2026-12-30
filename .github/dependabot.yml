@@ -1,0 +1,68 @@
+# Dependabot version updates.
+#
+# Weekly, with minor/patch bumps grouped into one PR per ecosystem
+# (majors still arrive as individual PRs for review). The 14-day
+# cooldown matches the pnpm `minimumReleaseAge` gate in the
+# pnpm-workspace.yaml files: a release must be two weeks old before it
+# is proposed, so freshly published (and possibly compromised)
+# versions are not picked up immediately. Cooldown never delays
+# Dependabot security updates.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /react
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      react-minor-and-patch:
+        patterns:
+          - '*'
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: npm
+    directory: /mailserver
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      mailserver-minor-and-patch:
+        patterns:
+          - '*'
+        update-types:
+          - minor
+          - patch
+
+  # Keeps the SHA-pinned actions in .github/workflows current;
+  # Dependabot updates the commit SHA and its version comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      actions-minor-and-patch:
+        patterns:
+          - '*'
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      docker-minor-and-patch:
+        patterns:
+          - '*'
+        update-types:
+          - minor
+          - patch
