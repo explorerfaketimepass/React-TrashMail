@@ -11,18 +11,33 @@ services:
     #   dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      # If a reverse proxy fronts the app on this host, prefer
-      # "127.0.0.1:4000:4000" so the app is not reachable from the LAN.
-      - "4000:4000"
-      - "2525:2525" # SMTP (inbound mail); point your MX/relay at host port 2525
+      # Web UI/API binds to loopback only by default: reach it from this host
+      # (http://localhost:4000) or through a reverse proxy on this host.
+      # To expose it on the LAN instead, change to "4000:4000" — but then
+      # anyone on the network can reach the login page, and TRUST_PROXY must
+      # stay 0 (see below).
+      - "127.0.0.1:4000:4000"
+      # SMTP (inbound mail) is published on all interfaces on purpose:
+      # sending servers must reach it. Point your MX/relay at host port
+      # 2525 (or forward public port 25 to it) and firewall it as needed.
+      - "2525:2525"
     environment:
       - MONGO_URI=mongodb://mongo:27017
       - DB_NAME=${DB_NAME:-myemails}
       - PORT=4000
+      # example.com is a local-testing placeholder; set your real recipient
+      # domain(s) for any internet-facing deployment (the app warns loudly
+      # at boot while example.com is configured in production).
       - ALLOWED_DOMAINS=${ALLOWED_DOMAINS:-example.com}
       - SMTP_PORT=2525 # >1024 so the non-root user can bind without extra caps
       - INBOUND_VERIFIED_GATEWAY_IP=${INBOUND_VERIFIED_GATEWAY_IP:-}
-      - TRUST_PROXY=${TRUST_PROXY:-1}
+      # Number of trusted reverse proxies in front of the web port.
+      # 0 (default) = clients connect directly; forwarded headers are ignored.
+      # Set 1 only behind one proxy on this host (e.g. nginx/Caddy) that sets
+      # X-Forwarded-For, 2 behind e.g. Cloudflare + nginx. Never set this
+      # higher than the real chain: direct clients could then spoof
+      # X-Forwarded-For and bypass rate limits.
+      - TRUST_PROXY=${TRUST_PROXY:-0}
       # NODE_ENV=production activates the JWT_SECRET fail-fast guard.
       - NODE_ENV=production
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
@@ -59,9 +74,9 @@ services:
       - "no-new-privileges:true"
     cap_drop:
       - ALL
-    cap_add:
-      # The image runs as non-root; SMTP (port 25) needs this to bind.
-      - NET_BIND_SERVICE
+    # No cap_add: web (4000) and SMTP (2525) are both >1024, so the non-root
+    # user binds them without NET_BIND_SERVICE. Only re-add that capability
+    # if you deliberately set SMTP_PORT below 1024 inside the container.
 
   mongo:
     # NOTE: MongoDB cannot skip major versions on existing data files.
@@ -86,6 +101,15 @@ services:
     pids_limit: 400
     security_opt:
       - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    cap_add:
+      # The mongo entrypoint starts as root, fixes ownership of /data/db and
+      # steps down to the mongodb user via gosu; it needs exactly these.
+      # mongod itself runs unprivileged and needs no capabilities.
+      - CHOWN
+      - SETGID
+      - SETUID
 
 volumes:
   mongo_data:

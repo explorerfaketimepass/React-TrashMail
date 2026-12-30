@@ -49,7 +49,10 @@ RUN cp -r ../react/build/* src/build/
 
 # Expose port and mount attachments volume
 ENV PORT=4000
-ENV TRUST_PROXY=2
+# Default: trust no proxy. Operators behind a reverse proxy must set
+# TRUST_PROXY to the exact proxy hop count (1 = one proxy, 2 = e.g.
+# Cloudflare + nginx); a higher value lets clients spoof X-Forwarded-For.
+ENV TRUST_PROXY=0
 VOLUME ["/React-TrashMail/mailserver/attachments"]
 
 # Default MONGO_URI can be overridden in compose / cloud env

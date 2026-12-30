@@ -1,5 +1,15 @@
 if (process.env.NODE_ENV !== "test") require("dotenv").config();
 
+const { parseTrustProxy, validateJwtSecret, parseJwtExpiry, placeholderDomainWarning } = require("./validate");
+
+// Security-sensitive settings fail closed: a misconfigured TRUST_PROXY,
+// JWT_SECRET or JWT_EXPIRY refuses to boot instead of silently weakening
+// rate limits or session security.
+const fatalConfig = (err) => {
+  console.error(`FATAL: ${err.message} Refusing to start.`);
+  process.exit(1);
+};
+
 // Parse an integer environment variable with radix 10 and strict validation.
 // - unset/empty  -> defaultValue (silent)
 // - valid int    -> the integer (0 preserved)
@@ -70,6 +80,24 @@ if (!isDevelopment && jwtSecret === DEV_JWT_FALLBACK) {
   );
   process.exit(1);
 }
+try {
+  validateJwtSecret(jwtSecret, process.env.NODE_ENV);
+} catch (err) {
+  fatalConfig(err);
+}
+
+let trustProxy;
+let jwtExpiry;
+try {
+  trustProxy = parseTrustProxy(process.env.TRUST_PROXY);
+  const parsedExpiry = parseJwtExpiry(process.env.JWT_EXPIRY);
+  jwtExpiry = parsedExpiry.expiry;
+  if (parsedExpiry.capped) {
+    console.warn(`WARNING: JWT_EXPIRY "${process.env.JWT_EXPIRY}" exceeds the 30-day maximum; capping session lifetime at 30d.`);
+  }
+} catch (err) {
+  fatalConfig(err);
+}
 
 const config = {
   smtpPort: parseIntEnv(process.env.SMTP_PORT, 25),
@@ -85,7 +113,9 @@ const config = {
   oidcIssuer: process.env.OIDC_ISSUER,
   oidcClientId: process.env.OIDC_CLIENT_ID,
   oidcClientSecret: process.env.OIDC_CLIENT_SECRET,
-  jwtExpiry: process.env.JWT_EXPIRY || "5d",
+  jwtExpiry,
+  // Validated reverse-proxy hop count (0 = direct connection, the default).
+  trustProxy,
   bcryptSaltRounds: parseIntEnv(process.env.BCRYPT_SALT_ROUNDS, 10),
   allowedDomains: parseDomains(process.env.ALLOWED_DOMAINS),
   // True when the operator explicitly configured ALLOWED_DOMAINS. When it is
@@ -119,5 +149,8 @@ const config = {
   mongoSocketTimeoutMS: parseIntEnv(process.env.MONGO_SOCKET_TIMEOUT_MS, 45000),
   mongoMaxPoolSize: parseIntEnv(process.env.MONGO_MAX_POOL_SIZE, 10),
 };
+
+const domainWarning = placeholderDomainWarning(config.allowedDomains, process.env.NODE_ENV);
+if (domainWarning) console.warn(domainWarning);
 
 module.exports = config;

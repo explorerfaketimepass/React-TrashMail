@@ -64,7 +64,9 @@ curl -fsS http://localhost:4000/health
 docker compose exec app pnpm create-invite-admin
 ```
 
-Open [local sign-up](http://localhost:4000/signup) and use the printed invite. The supplied Compose file exposes the web app on port **4000** and local SMTP on **2525**. It runs MongoDB alongside the app and mounts `mailserver/attachments/` for attachment files. The [quick start](docs/quick-start.md) includes a test message you can send through local SMTP.
+Open [local sign-up](http://localhost:4000/signup) and use the printed invite. The supplied Compose file binds the web app to **127.0.0.1:4000** (this host only, not the LAN) and publishes SMTP on **2525** so sending servers can reach it. It runs MongoDB alongside the app and mounts `mailserver/attachments/` for attachment files. The [quick start](docs/quick-start.md) includes a test message you can send through local SMTP.
+
+**Proxy topology:** with the defaults (`TRUST_PROXY=0`), clients connect directly and forwarded headers are ignored, so nobody can spoof their IP to bypass rate limits. If you put a reverse proxy (nginx, Caddy, Traefik) on the same host in front of the loopback web port, set `TRUST_PROXY=1` so the app reads the real client IP from `X-Forwarded-For`; behind two hops (for example Cloudflare plus nginx) set `TRUST_PROXY=2`. Never set it higher than your real proxy chain, and never raise it while the web port is directly reachable by untrusted clients. To expose the web app on your LAN without a proxy, change the Compose port mapping to `"4000:4000"` and keep `TRUST_PROXY=0`.
 
 For internet-facing email, configure your own recipient domains and route public SMTP port 25 to the receiver. If mail already arrives, an “awaiting TXT” status only refers to the optional ownership check. [Domain and DNS guide](docs/domain-setup.md) · [Backup and restore](docs/backup-restore.md)
 
@@ -73,10 +75,11 @@ For internet-facing email, configure your own recipient domains and route public
 
 | Setting | What to configure |
 | --- | --- |
-| `ALLOWED_DOMAINS` | Recipient domains the SMTP server should accept. Compose defaults to `example.com` for local testing. |
-| `JWT_SECRET` | A strong, persistent session-signing secret, required by Compose. |
+| `ALLOWED_DOMAINS` | Recipient domains the SMTP server should accept. Compose defaults to `example.com` for local testing; set your real domain(s) for internet-facing use (the app warns at boot while `example.com` is configured in production). |
+| `JWT_SECRET` | A strong, persistent session-signing secret, required by Compose. Production refuses to boot with fewer than 32 characters; generate one with `openssl rand -hex 32`. |
+| `JWT_EXPIRY` | Session lifetime (default `5d`, e.g. `12h`, `2w`). Values above 30 days are capped at 30 days. |
 | `MONGO_URI` and `DB_NAME` | Compose connects to the bundled `mongo` service and defaults to the `myemails` database. |
-| `TRUST_PROXY` and `FORCE_HTTPS` | Match the actual reverse-proxy chain. Enable forced HTTPS only where TLS is configured. |
+| `TRUST_PROXY` and `FORCE_HTTPS` | `TRUST_PROXY` is the exact number of trusted reverse proxies in front of the web port (integer 0–5, default `0` = direct connection; invalid values refuse to boot). Enable forced HTTPS only where TLS is configured. |
 | `INTEGRATIONS_ORIGIN` | The public origin advertised to REST and MCP clients. |
 | Attachment storage | Make the bind mount writable by the container’s `node` user (UID 1000) and back it up with the database. |
 
