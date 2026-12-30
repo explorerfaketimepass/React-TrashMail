@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import api, { isCanceled } from "../../../api";
+import { validateSsoRedirectUrl } from "../../../utils/urlSecurity";
 import { useAuth } from "../../../context/AuthContext";
 import { useAuthMethodConfig } from "../../../hooks/useAuthMethodConfig";
 import Button from "../../ui/Button";
@@ -38,7 +39,12 @@ function TeamSsoManager() {
           setIdentity(data);
           setNotice("Sample team account linked.");
         } else {
-          window.location.assign(data.redirectUrl);
+          const redirectUrl = validateSsoRedirectUrl(data.redirectUrl);
+          if (!redirectUrl) {
+            setError("Team SSO returned an unsafe redirect. Try again later.");
+            return;
+          }
+          window.location.assign(redirectUrl);
         }
       }
     } catch (failure) {

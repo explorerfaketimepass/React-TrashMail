@@ -1,5 +1,6 @@
 import axios from "axios";
 import { env } from "./env";
+import { isApiOriginRequest, validateApiBaseUrl } from "./utils/urlSecurity";
 
 // Requests to these paths are part of the auth handshake itself; a 401 here
 // means "bad credentials", not "session expired", so it must NOT trigger the
@@ -7,15 +8,19 @@ import { env } from "./env";
 const AUTH_PATH_PREFIX = "/api/auth/";
 const DEFAULT_TIMEOUT_MS = Number(env.REACT_APP_API_TIMEOUT_MS) || 15000;
 
-if (!env.REACT_APP_API_URL) {
-  // Not fatal (valid for same-origin deploys) but usually a misconfiguration.
+// Fail closed at startup: a misconfigured API URL (plain http to a remote
+// host, embedded credentials, garbage) must stop the app rather than send
+// the auth token somewhere unintended. Empty = same-origin, which is valid.
+const API_BASE_URL = validateApiBaseUrl(env.REACT_APP_API_URL);
+
+if (!API_BASE_URL) {
   console.warn("[api] REACT_APP_API_URL is empty; requests will target the current origin.");
 }
 
-// Shared API client: injects the auth token on every request and
+// Shared API client: injects the auth token on API-origin requests and
 // funnels session-expiry 401s into a single logout handler.
 const api = axios.create({
-  baseURL: env.REACT_APP_API_URL,
+  baseURL: API_BASE_URL,
   timeout: DEFAULT_TIMEOUT_MS,
 });
 
@@ -33,7 +38,10 @@ const isAuthRequest = (config) => typeof config?.url === "string" && config.url.
 
 api.interceptors.request.use((config) => {
   const token = getToken();
-  if (token && !config.headers.has("Authorization")) {
+  // Only attach the token when the request actually targets the configured
+  // API origin — an absolute URL to any other origin must never receive it.
+  const targetsApi = isApiOriginRequest(config.url, config.baseURL, API_BASE_URL, window.location.origin);
+  if (token && targetsApi && !config.headers.has("Authorization")) {
     config.headers["x-auth-token"] = token;
   }
   return config;

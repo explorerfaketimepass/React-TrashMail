@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { motion, useReducedMotion } from "framer-motion";
 import { LogIn, Eye, EyeOff, AlertCircle } from "lucide-react";
 import api from "../../../api";
+import { validateSsoRedirectUrl } from "../../../utils/urlSecurity";
 import { useAuth } from "../../../context/AuthContext";
 import { useAuthMethodConfig } from "../../../hooks/useAuthMethodConfig";
 import Input from "../../ui/Input";
@@ -39,7 +40,9 @@ const Login = () => {
     try {
       if (demo) return login();
       const { data } = await api.post("/api/auth/sso/login/start");
-      window.location.assign(data.redirectUrl);
+      const redirectUrl = validateSsoRedirectUrl(data.redirectUrl);
+      if (!redirectUrl) return { success: false, message: "Team SSO returned an unsafe redirect. Try again or use your password." };
+      window.location.assign(redirectUrl);
       return { success: true };
     } catch (failure) {
       return { success: false, message: failure.response?.data?.error || "Could not start team SSO. Try again or use your password." };

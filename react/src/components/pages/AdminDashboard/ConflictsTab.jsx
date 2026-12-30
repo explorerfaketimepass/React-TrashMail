@@ -1,9 +1,10 @@
 import useAdminTable from "../../../hooks/useAdminTable";
 import DataTable from "../../common/DataTable";
+import { inboxPath } from "../../../utils/routes";
 import { InboxLink, TableSearch, formatDate } from "./shared";
 
 const conflictColumns = [
-  { id: "emailId", label: "Email ID", sortable: true, format: (value) => <InboxLink to={`/inbox/${value}`}>{value}</InboxLink> },
+  { id: "emailId", label: "Email ID", sortable: true, format: (value) => <InboxLink to={inboxPath(value)}>{value}</InboxLink> },
   { id: "accessCount", label: "Access Count", sortable: true },
   { id: "lastAccess", label: "Last Access", sortable: true, format: formatDate },
   { id: "users", label: "Users Involved", format: (value) => value.join(", ") },

@@ -2,11 +2,17 @@ import { Link } from "react-router-dom";
 import { Search } from "lucide-react";
 import { useAuth } from "../../../context/AuthContext";
 import Input from "../../ui/Input";
+import { inboxPath } from "../../../utils/routes";
 
 export const InboxLink = ({ to, children }) => {
   const demo = useAuth()?.demo;
   return (
-    <Link to={to} target={demo ? undefined : "_blank"} className="break-all text-accent hover:underline focus-ring rounded">
+    <Link
+      to={to}
+      target={demo ? undefined : "_blank"}
+      rel={demo ? undefined : "noreferrer"}
+      className="break-all text-accent hover:underline focus-ring rounded"
+    >
       {children}
     </Link>
   );
@@ -29,13 +35,13 @@ export const formatBytes = (value) => {
 // Columns shared by every email-listing tab.
 export const emailColumns = [
   { id: "date", label: "Date", sortable: true, format: formatDate },
-  { id: "emailId", label: "To", sortable: true, format: (value) => <InboxLink to={`/inbox/${value}`}>{value}</InboxLink> },
+  { id: "emailId", label: "To", sortable: true, format: (value) => <InboxLink to={inboxPath(value)}>{value}</InboxLink> },
   { id: "from", label: "From", sortable: true, format: (value) => value?.text || "" },
   {
     id: "subject",
     label: "Subject",
     sortable: true,
-    format: (value, row) => <InboxLink to={`/inbox/${row.emailId}/${row._id}`}>{value}</InboxLink>,
+    format: (value, row) => <InboxLink to={`${inboxPath(row.emailId)}/${encodeURIComponent(row._id)}`}>{value}</InboxLink>,
   },
 ];
 
