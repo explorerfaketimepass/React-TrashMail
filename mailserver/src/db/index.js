@@ -26,6 +26,13 @@ async function connectWithRetry(retries = 5, delay = 5000) {
       // but do not prevent startup.
       try {
         await db.collection("emails").createIndex({ emailId: 1 });
+        // Inbox list/search: equality on emailId + sort/range on date in one
+        // index, so the common inbox query avoids a separate in-memory sort.
+        // Deliberately no text index: only one is allowed per collection, it
+        // would index whole bodies (large, write-amplifying) and change match
+        // semantics from substring to stemmed terms; regex search is instead
+        // bounded by capped terms + maxTimeMS in the controllers.
+        await db.collection("emails").createIndex({ emailId: 1, date: -1 });
         await db.collection("push_subscriptions").createIndex({ inbox: 1 });
         await db.collection("emails").createIndex({ date: -1 }); // For sorting by date
         await db.collection("emails").createIndex({ privateExpiresAt: 1 }, { sparse: true });

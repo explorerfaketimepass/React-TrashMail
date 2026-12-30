@@ -14,6 +14,14 @@ const { escapeRegex } = require("../utils/regex");
 
 const toObjectId = (v) => (ObjectId.isValid(v) ? new ObjectId(v) : null);
 
+// Bound every list/search/count/aggregate query so an unindexed regex scan
+// cannot pin a MongoDB worker indefinitely, and cap search terms so a
+// multi-KB term cannot force expensive regex scans (mirrors emailController).
+const QUERY_MAX_TIME_MS = 5000;
+const SEARCH_TERM_MAX_LENGTH = 256;
+const capSearchTerm = (search) => String(search).slice(0, SEARCH_TERM_MAX_LENGTH);
+const searchRegex = (search) => ({ $regex: escapeRegex(capSearchTerm(search)), $options: "i" });
+
 // Restrict sort keys to an allowlist so clients cannot force unindexed
 // in-memory sorts or sort on internal fields.
 const buildSort = (sortBy, sortOrder, allowed, fallback) => {
@@ -96,9 +104,9 @@ const adminController = {
 
       if (search) {
         filter.$or = [
-          { "details.username": { $regex: escapeRegex(search), $options: "i" } },
-          { "details.emailId": { $regex: escapeRegex(search), $options: "i" } },
-          { action: { $regex: escapeRegex(search), $options: "i" } },
+          { "details.username": searchRegex(search) },
+          { "details.emailId": searchRegex(search) },
+          { action: searchRegex(search) },
         ];
       }
 
@@ -107,9 +115,9 @@ const adminController = {
       const db = getDB();
       const skip = (page - 1) * limit;
 
-      const logs = await db.collection("audit_logs").find(filter).sort(sort).skip(skip).limit(limit).toArray();
+      const logs = await db.collection("audit_logs").find(filter, { maxTimeMS: QUERY_MAX_TIME_MS }).sort(sort).skip(skip).limit(limit).toArray();
 
-      const total = await db.collection("audit_logs").countDocuments(filter);
+      const total = await db.collection("audit_logs").countDocuments(filter, { maxTimeMS: QUERY_MAX_TIME_MS });
 
       res.json({ logs, total, page, totalPages: Math.ceil(total / limit) });
     } catch (error) {
@@ -124,7 +132,7 @@ const adminController = {
       const limit = Math.min(Math.max(parseInt(req.query.limit) || 50, 1), 100);
       const { search, sortBy = "lastAccess", sortOrder = "desc" } = req.query;
 
-      const result = await auditService.getConflicts(page, limit, search, sortBy, sortOrder);
+      const result = await auditService.getConflicts(page, limit, search ? capSearchTerm(search) : search, sortBy, sortOrder);
       res.json(result);
     } catch (error) {
       console.error("Error fetching conflicts:", error);
@@ -209,7 +217,7 @@ const adminController = {
 
       const filter = {};
       if (search) {
-        filter.code = { $regex: escapeRegex(search), $options: "i" };
+        filter.code = searchRegex(search);
       }
       const now = new Date();
       if (status === "used") {
@@ -227,8 +235,8 @@ const adminController = {
       const db = getDB();
       const invitesCollection = db.collection("invites");
 
-      const invites = await invitesCollection.find(filter).sort(sort).skip(skip).limit(limit).toArray();
-      const total = await invitesCollection.countDocuments(filter);
+      const invites = await invitesCollection.find(filter, { maxTimeMS: QUERY_MAX_TIME_MS }).sort(sort).skip(skip).limit(limit).toArray();
+      const total = await invitesCollection.countDocuments(filter, { maxTimeMS: QUERY_MAX_TIME_MS });
 
       // Batch-resolve createdBy/usedBy usernames with a single $in query.
       const userIds = new Set();
@@ -239,7 +247,10 @@ const adminController = {
       const userDocs = userIds.size
         ? await db
             .collection("users")
-            .find({ _id: { $in: [...userIds].filter(ObjectId.isValid).map((id) => new ObjectId(id)) } })
+            .find(
+              { _id: { $in: [...userIds].filter(ObjectId.isValid).map((id) => new ObjectId(id)) } },
+              { maxTimeMS: QUERY_MAX_TIME_MS }
+            )
             .project({ username: 1 })
             .toArray()
         : [];
@@ -475,15 +486,18 @@ const adminController = {
       const emailRetentionDays = await getEffectiveRetentionDays();
       const visibleMail = { ...publicMail(), ...(await retainedMail(emailRetentionDays)) };
       const [totalUsers, disabledUsers, totalEmails, emailsToday, activeInvites, usedInvites] = await Promise.all([
-        db.collection("users").countDocuments({}),
-        db.collection("users").countDocuments({ disabled: true }),
-        db.collection("emails").countDocuments(visibleMail),
-        db.collection("emails").countDocuments({ ...visibleMail, date: { $gte: startOfDay } }),
-        db.collection("invites").countDocuments({
-          used: false,
-          $or: [{ expiresAt: null }, { expiresAt: { $exists: false } }, { expiresAt: { $gt: now } }],
-        }),
-        db.collection("invites").countDocuments({ used: true }),
+        db.collection("users").countDocuments({}, { maxTimeMS: QUERY_MAX_TIME_MS }),
+        db.collection("users").countDocuments({ disabled: true }, { maxTimeMS: QUERY_MAX_TIME_MS }),
+        db.collection("emails").countDocuments(visibleMail, { maxTimeMS: QUERY_MAX_TIME_MS }),
+        db.collection("emails").countDocuments({ ...visibleMail, date: { $gte: startOfDay } }, { maxTimeMS: QUERY_MAX_TIME_MS }),
+        db.collection("invites").countDocuments(
+          {
+            used: false,
+            $or: [{ expiresAt: null }, { expiresAt: { $exists: false } }, { expiresAt: { $gt: now } }],
+          },
+          { maxTimeMS: QUERY_MAX_TIME_MS }
+        ),
+        db.collection("invites").countDocuments({ used: true }, { maxTimeMS: QUERY_MAX_TIME_MS }),
       ]);
 
       const [attachmentStorageBytes, observability] = await Promise.all([
@@ -518,17 +532,17 @@ const adminController = {
 
       if (search) {
         filter.$or = [
-          { subject: { $regex: escapeRegex(search), $options: "i" } },
-          { "from.text": { $regex: escapeRegex(search), $options: "i" } },
-          { emailId: { $regex: escapeRegex(search), $options: "i" } },
+          { subject: searchRegex(search) },
+          { "from.text": searchRegex(search) },
+          { emailId: searchRegex(search) },
         ];
       }
 
       const sort = buildSort(sortBy, sortOrder, EMAIL_SORT_FIELDS, "date");
 
-      const emails = await collection.find(filter).sort(sort).skip(skip).limit(limit).toArray();
+      const emails = await collection.find(filter, { maxTimeMS: QUERY_MAX_TIME_MS }).sort(sort).skip(skip).limit(limit).toArray();
 
-      const total = await collection.countDocuments(filter);
+      const total = await collection.countDocuments(filter, { maxTimeMS: QUERY_MAX_TIME_MS });
 
       res.json({ emails, total, page, totalPages: Math.ceil(total / limit) });
     } catch (error) {
@@ -552,24 +566,27 @@ const adminController = {
       const filter = { ...publicMail(), ...(await retainedMail()) };
       if (search) {
         filter.$or = [
-          { subject: { $regex: escapeRegex(search), $options: "i" } },
-          { "from.text": { $regex: escapeRegex(search), $options: "i" } },
-          { emailId: { $regex: escapeRegex(search), $options: "i" } },
+          { subject: searchRegex(search) },
+          { "from.text": searchRegex(search) },
+          { emailId: searchRegex(search) },
         ];
       }
 
       const sort = buildSort(sortBy, sortOrder, EMAIL_SORT_FIELDS, "date");
 
       // 1. Fetch Emails
-      const emails = await emailsCollection.find(filter).sort(sort).skip(skip).limit(limit).toArray();
+      const emails = await emailsCollection.find(filter, { maxTimeMS: QUERY_MAX_TIME_MS }).sort(sort).skip(skip).limit(limit).toArray();
 
-      const totalEmails = await emailsCollection.countDocuments(filter);
+      const totalEmails = await emailsCollection.countDocuments(filter, { maxTimeMS: QUERY_MAX_TIME_MS });
 
       // 2. Enrich with Access Logs — batched with $in instead of per-email queries
       const emailIds = emails.map((e) => e._id);
       const logs = emailIds.length
         ? await auditCollection
-            .find({ action: "READ_EMAIL", "details.messageId": { $in: emailIds } })
+            .find(
+              { action: "READ_EMAIL", "details.messageId": { $in: emailIds } },
+              { maxTimeMS: QUERY_MAX_TIME_MS }
+            )
             .project({ userId: 1, "details.messageId": 1 })
             .toArray()
         : [];
@@ -585,7 +602,10 @@ const adminController = {
 
       const userDocs = allUserIds.size
         ? await usersCollection
-            .find({ _id: { $in: [...allUserIds].filter(ObjectId.isValid).map((id) => new ObjectId(id)) } })
+            .find(
+              { _id: { $in: [...allUserIds].filter(ObjectId.isValid).map((id) => new ObjectId(id)) } },
+              { maxTimeMS: QUERY_MAX_TIME_MS }
+            )
             .project({ username: 1 })
             .toArray()
         : [];
@@ -662,7 +682,7 @@ const adminController = {
           {
             $limit: limit,
           },
-        ])
+        ], { maxTimeMS: QUERY_MAX_TIME_MS })
         .toArray();
 
       res.json({
@@ -695,18 +715,18 @@ const adminController = {
 
       if (search) {
         filter.$or = [
-          { subject: { $regex: escapeRegex(search), $options: "i" } },
-          { "from.text": { $regex: escapeRegex(search), $options: "i" } },
-          { emailId: { $regex: escapeRegex(search), $options: "i" } },
+          { subject: searchRegex(search) },
+          { "from.text": searchRegex(search) },
+          { emailId: searchRegex(search) },
         ];
       }
 
       const sort = buildSort(sortBy, sortOrder, EMAIL_SORT_FIELDS, "date");
 
       // Get emails with attachments
-      const emails = await collection.find(filter).sort(sort).skip(skip).limit(limit).toArray();
+      const emails = await collection.find(filter, { maxTimeMS: QUERY_MAX_TIME_MS }).sort(sort).skip(skip).limit(limit).toArray();
 
-      const total = await collection.countDocuments(filter);
+      const total = await collection.countDocuments(filter, { maxTimeMS: QUERY_MAX_TIME_MS });
 
       // Calculate attachment sizes
       const fs = require("fs");

@@ -6,6 +6,47 @@ const { canAccessEmailDomain } = require("../middleware/validationMiddleware");
 const { hasCurrentCredential } = require("./accountSessionService");
 const { isPrivateMailbox, liveMailbox, privateMailboxRole } = require("./privateMailboxService");
 
+// A client that stops reading must not let Node buffer events without bound:
+// once the unsent backlog passes this cap the stream is dropped (the client
+// can reconnect and refetch). Payload subject/from are truncated for the
+// same reason — a hostile sender controls both, and SSE is only a nudge to
+// refetch, never the source of truth.
+const MAX_BUFFERED_BYTES = 256 * 1024;
+const MAX_PAYLOAD_FIELD_LENGTH = 256;
+// Hard stream lifetime even for a still-valid token, so authorization state
+// (role/domains/disabled) is re-established through a fresh connection
+// regularly; token expiry ends the stream sooner (checked on heartbeat).
+const MAX_STREAM_LIFETIME_MS = 60 * 60 * 1000;
+const HEARTBEAT_MS = 30000;
+
+const truncateField = (value) =>
+  typeof value === "string" && value.length > MAX_PAYLOAD_FIELD_LENGTH
+    ? value.slice(0, MAX_PAYLOAD_FIELD_LENGTH)
+    : value;
+
+// Deep-clone plain data, truncating subject/from wherever they appear
+// (top-level update, { type, data } admin envelope, nested from.text /
+// from.value[].address|name). Non-plain values (Date, ObjectId) pass through
+// untouched so JSON.stringify keeps their normal encoding. The caller's
+// object is never mutated.
+function truncatePayload(value, inFrom = false) {
+  if (Array.isArray(value)) return value.map((item) => truncatePayload(item, inFrom));
+  if (!value || typeof value !== "object") return inFrom ? truncateField(value) : value;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (key === "subject" || key === "from") {
+      out[key] = typeof val === "string" ? truncateField(val) : truncatePayload(val, true);
+    } else if (inFrom && (key === "text" || key === "address" || key === "name" || key === "html")) {
+      out[key] = truncateField(val);
+    } else {
+      out[key] = truncatePayload(val, inFrom);
+    }
+  }
+  return out;
+}
+
 const userProjection = {
   disabled: 1, role: 1, allowedDomains: 1, "passkeys._id": 1,
   "ssoIdentity.id": 1, "ssoIdentity.issuer": 1, "ssoIdentity.clientId": 1,
@@ -27,6 +68,10 @@ class SSEService extends EventEmitter {
       perUser: config.sseMaxConnectionsPerUser || 5,
       global: config.sseMaxConnectionsGlobal || 500,
     };
+    // Instance fields (not just module constants) so tests/ops can tune them.
+    this.maxBufferedBytes = config.sseMaxBufferedBytes || MAX_BUFFERED_BYTES;
+    this.maxStreamLifetimeMs = config.sseMaxStreamLifetimeMs || MAX_STREAM_LIFETIME_MS;
+    this.heartbeatMs = config.sseHeartbeatMs || HEARTBEAT_MS;
   }
 
   _tryReserve(ip, userId) {
@@ -99,8 +144,8 @@ class SSEService extends EventEmitter {
       Connection: "keep-alive",
     });
 
-    this._safeWrite(res, ": connected\n\n");
     let closed = false;
+    const startedAt = Date.now();
     const cleanup = () => {
       if (closed) return;
       closed = true;
@@ -119,29 +164,47 @@ class SSEService extends EventEmitter {
     };
 
     const heartbeat = setInterval(() => {
-      if (!this._isWritable(res)) return cleanup();
-      this._safeWrite(res, ":\n\n");
-    }, 30000);
+      // Enforce token expiry / max lifetime and the backpressure cap even
+      // when no events are flowing, not only at broadcast time.
+      if (!this._isWritable(res) || this._isExpired(startedAt, claims) || this._isBackpressured(res)) {
+        return cleanup();
+      }
+      if (!this._safeWrite(res, ":\n\n")) cleanup();
+    }, this.heartbeatMs);
+    if (typeof heartbeat.unref === "function") heartbeat.unref();
 
-    this.sessions.set(res, { userId, claims, close: cleanup });
+    this.sessions.set(res, { userId, claims, startedAt, close: cleanup });
     res.on("close", cleanup);
     res.on("error", cleanup);
+    if (!this._safeWrite(res, ": connected\n\n")) cleanup();
   }
 
   _isWritable(res) {
     return !res.writableEnded && res.writable !== false;
   }
 
-  // Returns false only when the connection is dead (ended or write threw) —
-  // a backpressure `false` from res.write is NOT treated as fatal.
+  _isBackpressured(res) {
+    return typeof res.writableLength === "number" && res.writableLength > this.maxBufferedBytes;
+  }
+
+  _isExpired(startedAt, claims) {
+    const now = Date.now();
+    if (startedAt && now - startedAt >= this.maxStreamLifetimeMs) return true;
+    return Boolean(claims && claims.exp !== undefined && claims.exp <= now / 1000);
+  }
+
+  // Returns false when the connection is dead (ended or write threw) or the
+  // unsent backlog exceeds the cap — callers close the stream in both cases.
+  // A single write returning false (kernel buffer full) is not by itself
+  // fatal; only an accumulated backlog past the cap drops the client.
   _safeWrite(res, payload) {
-    if (!this._isWritable(res)) return false;
+    if (!this._isWritable(res) || this._isBackpressured(res)) return false;
     try {
       res.write(payload);
-      return true;
     } catch (_) {
       return false;
     }
+    return !this._isBackpressured(res);
   }
 
   async _broadcast(set, payload, { emailId, admin = false } = {}) {
@@ -169,7 +232,7 @@ class SSEService extends EventEmitter {
         if (!session) continue;
         const user = accounts.get(session.userId);
         const allowed = user && !user.disabled &&
-          (session.claims.exp === undefined || session.claims.exp > Date.now() / 1000) &&
+          !this._isExpired(session.startedAt, session.claims) &&
           hasCurrentCredential(session.claims, user) &&
           (!admin || user.role === "admin") &&
           (!emailId || canAccessEmailDomain(emailId, user)) &&
@@ -186,15 +249,19 @@ class SSEService extends EventEmitter {
   sendUpdate(emailId, data) {
     const set = this.clients.get(emailId);
     if (!set) return;
-    return this._broadcast(set, `data: ${JSON.stringify(data)}\n\n`, { emailId });
+    return this._broadcast(set, `data: ${JSON.stringify(truncatePayload(data))}\n\n`, { emailId });
   }
 
   sendAdminUpdate(type, data) {
-    return this._broadcast(this.adminClients, `data: ${JSON.stringify({ type, data })}\n\n`, { admin: true });
+    return this._broadcast(
+      this.adminClients,
+      `data: ${JSON.stringify({ type, data: truncatePayload(data) })}\n\n`,
+      { admin: true }
+    );
   }
 
   sendAllEmailsUpdate(data) {
-    return this._broadcast(this.allEmailsClients, `data: ${JSON.stringify(data)}\n\n`, { admin: true });
+    return this._broadcast(this.allEmailsClients, `data: ${JSON.stringify(truncatePayload(data))}\n\n`, { admin: true });
   }
 
   getClientCount() {
@@ -207,3 +274,7 @@ class SSEService extends EventEmitter {
 }
 
 module.exports = new SSEService();
+module.exports.MAX_BUFFERED_BYTES = MAX_BUFFERED_BYTES;
+module.exports.MAX_STREAM_LIFETIME_MS = MAX_STREAM_LIFETIME_MS;
+module.exports.MAX_PAYLOAD_FIELD_LENGTH = MAX_PAYLOAD_FIELD_LENGTH;
+module.exports.truncatePayload = truncatePayload;

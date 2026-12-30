@@ -13,6 +13,12 @@ const { getReplyRecipient, replyToMessage } = require("../services/mailboxReply"
 const { expirationConditions, retainedMail } = require("../services/mailRetention");
 const messageLabels = require("../services/messageLabelService");
 
+// Bound every list/search/count query so an unindexed regex scan cannot pin
+// a MongoDB worker (and a pooled connection) indefinitely.
+const QUERY_MAX_TIME_MS = 5000;
+const SEARCH_TERM_MAX_LENGTH = 256;
+const RETENTION_BATCH_MAX = 500;
+const RETENTION_QUERY_MAX_TIME_MS = 30000;
 const clampPage = (value) => Math.max(parseInt(value) || 1, 1);
 const clampLimit = (value) => Math.min(Math.max(parseInt(value) || 50, 1), 100);
 const EXPORT_MAX_MESSAGES = 25;
@@ -41,7 +47,7 @@ const buildSearchFilterQuery = (baseQuery, { search, filter }) => {
 
   if (search) {
     // Cap length so a multi-KB search term cannot force expensive regex scans.
-    const term = String(search).slice(0, 256);
+    const term = String(search).slice(0, SEARCH_TERM_MAX_LENGTH);
     const regex = { $regex: escapeRegex(term), $options: "i" };
     query.$and = [{ $or: [{ subject: regex }, { "from.text": regex }, { text: regex }] }];
   }
@@ -90,24 +96,42 @@ async function deleteEmailAndAttachments(emailID, email_id) {
   return deleteResult.deletedCount;
 }
 
+// One bounded page of expired mail, keyset-paginated by _id so the retention
+// cron never loads the whole expired set into memory and a row whose deletion
+// keeps failing cannot make the run loop on the same batch forever (it is
+// retried on the next run instead).
+async function getOldEmailsBatch(days, { limit = RETENTION_BATCH_MAX, afterId = null } = {}) {
+  const batchLimit = Math.min(Math.max(parseInt(limit) || RETENTION_BATCH_MAX, 1), RETENTION_BATCH_MAX);
+  const query = { $or: expirationConditions(days) };
+  if (afterId) query._id = { $gt: afterId instanceof ObjectId ? afterId : new ObjectId(afterId) };
+  const oldEmails = await getDB()
+    .collection("emails")
+    .find(query, {
+      projection: { _id: 1, emailId: 1 },
+      batchSize: batchLimit,
+      maxTimeMS: RETENTION_QUERY_MAX_TIME_MS,
+    })
+    .sort({ _id: 1 })
+    .limit(batchLimit)
+    .toArray();
+
+  // Map to expected format { emailID: userEmail, emailId: objectId }
+  return oldEmails.map((email) => ({
+    emailID: email.emailId,
+    emailId: email._id,
+  }));
+}
+
 async function getOldEmails(days) {
   try {
-    const db = getDB();
-    const oldEmails = await db
-      .collection("emails")
-      .find(
-        {
-          $or: expirationConditions(days),
-        },
-        { projection: { _id: 1, emailId: 1 } }
-      )
-      .toArray();
-
-    // Map to expected format { emailID: userEmail, emailId: objectId }
-    return oldEmails.map((email) => ({
-      emailID: email.emailId,
-      emailId: email._id,
-    }));
+    const all = [];
+    let afterId = null;
+    for (;;) {
+      const batch = await getOldEmailsBatch(days, { afterId });
+      all.push(...batch);
+      if (batch.length < RETENTION_BATCH_MAX) return all;
+      afterId = batch[batch.length - 1].emailId;
+    }
   } catch (error) {
     console.error("Error retrieving old emails:", error);
     throw error;
@@ -141,8 +165,13 @@ const emailController = {
       const { emails, totalCount } = label
         ? await messageLabels.filterMessages({ ownerId: req.user.id, emailId, label, query, projection, sort, skip, limit })
         : {
-            totalCount: await collection.countDocuments(query),
-            emails: await collection.find(query, { projection }).sort(sort).skip(skip).limit(limit).toArray(),
+            totalCount: await collection.countDocuments(query, { maxTimeMS: QUERY_MAX_TIME_MS }),
+            emails: await collection
+              .find(query, { projection, maxTimeMS: QUERY_MAX_TIME_MS })
+              .sort(sort)
+              .skip(skip)
+              .limit(limit)
+              .toArray(),
           };
       if (label) res.set("Cache-Control", "private, no-store");
 
@@ -171,11 +200,14 @@ const emailController = {
       emailId = emailId.toLowerCase();
 
       const db = getDB();
-      const unreadCount = await db.collection("emails").countDocuments({
-        emailId: emailId,
-        readStatus: { $ne: true },
-        ...(await retainedMail()),
-      });
+      const unreadCount = await db.collection("emails").countDocuments(
+        {
+          emailId: emailId,
+          readStatus: { $ne: true },
+          ...(await retainedMail()),
+        },
+        { maxTimeMS: QUERY_MAX_TIME_MS }
+      );
 
       return res.json({ unreadCount });
     } catch (error) {
@@ -198,10 +230,11 @@ const emailController = {
       const sort = buildSort({ sortBy, sortOrder });
 
       // Get total count for pagination (reflects search/filter)
-      const totalCount = await collection.countDocuments(query);
+      const totalCount = await collection.countDocuments(query, { maxTimeMS: QUERY_MAX_TIME_MS });
 
       const allEmails = await collection
         .find(query, {
+          maxTimeMS: QUERY_MAX_TIME_MS,
           projection: {
             "from.text": 1,
             subject: 1,
@@ -513,4 +546,4 @@ const emailController = {
   },
 };
 
-module.exports = { emailController, deleteEmailAndAttachments, getOldEmails };
+module.exports = { emailController, deleteEmailAndAttachments, getOldEmails, getOldEmailsBatch, QUERY_MAX_TIME_MS, SEARCH_TERM_MAX_LENGTH };
